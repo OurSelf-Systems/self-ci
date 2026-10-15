@@ -1305,10 +1305,13 @@ _vm32-compile-netbsd-sparc64 port:
     @just _banner "Finished vm32 on NetBSD sparc64"
 
 # Alpine x86 is natively 32-bit (no multilib/PKG_CONFIG_LIBDIR gymnastics
-# needed) and the first musl-libc platform in this CI. phkmalloc (built at
-# provision time) is linked --whole-archive so its malloc/free interpose over
-# musl's for the whole process, keeping C-heap pointers below the oop-tag
-# bit — the musl equivalent of the glibc mallopt/__morecore trick.
+# needed) and the first musl-libc platform in this CI. -DSELF_PHKMALLOC=ON
+# compiles the phkmalloc bundled in vm/src/any/phkmalloc (upstream PR #187)
+# into the executable, so its malloc/free interpose over musl's for the
+# whole process, keeping C-heap pointers below the oop-tag bit — the musl
+# equivalent of the glibc mallopt/__morecore trick. The provision-time
+# /usr/lib/libphkmalloc.a is no longer linked; it can be dropped from the
+# image once no older source tree needs it.
 #
 # -no-pie: Alpine's gcc links PIE by default, and the i386 runtime assembly
 # (runtime_asm_gcc_i386.S, asmPrims_i386.S) addresses processSemaphore,
@@ -1318,7 +1321,7 @@ _vm32-compile-netbsd-sparc64 port:
 _vm32-compile-alpine-x86 port:
     @just _action "Compiling vm32 on Alpine x86"
     @just _rsync {{port}}
-    @just do {{port}} 'cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF -DCMAKE_EXE_LINKER_FLAGS="-no-pie -Wl,--whole-archive /usr/lib/libphkmalloc.a -Wl,--no-whole-archive" && cmake --build build -j$(nproc)'
+    @just do {{port}} 'cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF -DSELF_PHKMALLOC=ON -DCMAKE_EXE_LINKER_FLAGS="-no-pie" && cmake --build build -j$(nproc)'
     @just do {{port}} 'cd /tmp/self-build/objects && echo "saveAs: '"'"'auto.snap'"'"'. _Quit" | ../build/Self -f worldBuilder.self -o morphic'
     @just do {{port}} 'cd /tmp/self-build && echo "_Quit" | build/Self -s objects/auto.snap'
     @just do {{port}} 'cd /tmp/self-build && build/Self -s objects/auto.snap --runAutomaticTests --headless'
