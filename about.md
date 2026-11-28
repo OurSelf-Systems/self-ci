@@ -67,7 +67,7 @@ Only setup recipes boot without `-snapshot` (to save provisioning changes).
 | cmake source | `cmake -S vm64` | `cmake -S vm` |
 | Build dir | `build` | `build` |
 | Test steps | 4: VM tests, snapshot build, snapshot load, Self suite (`--runAutomaticTests --headless`) | 3: snapshot build, snapshot load, Self suite (`--runAutomaticTests --headless`) |
-| FreeBSD compiler | system gcc (pkg) | default `gcc`/`g++` inside the `/compat/i386` lib32 chroot |
+| FreeBSD compiler | arm64: system clang (default) or gcc14 (`-gcc` recipe); amd64: gcc14 | system clang (default) or `gcc`/`g++` (`-gcc` recipe) inside the `/compat/i386` lib32 chroot |
 
 Each VM codebase uses its own dedicated image, so there is no build directory collision.
 
@@ -104,9 +104,9 @@ Each VM codebase uses its own dedicated image, so there is no build directory co
 | Ubuntu ARM64 | g++ | `cmake g++ libx11-dev libxext-dev libncurses-dev rsync` |
 | Ubuntu AMD64 | g++ | `cmake g++ libx11-dev libxext-dev libncurses-dev rsync` |
 | Ubuntu AMD64 multilib | g++ + multilib | `cmake g++ rsync` + `gcc-multilib g++-multilib libc6-dev-i386 libx11-dev:i386 libxext-dev:i386 libncurses-dev:i386` |
-| FreeBSD ARM64 | gcc (pkg) | `cmake gcc libX11 libXext ncurses rsync sudo` |
-| FreeBSD AMD64 | gcc (pkg) | `cmake gcc libX11 libXext ncurses rsync sudo` |
-| FreeBSD AMD64 lib32 | system `gcc`/`g++` inside `/compat/i386` chroot | host: `cmake rsync sudo`; chroot: `gcc binutils libX11 libXext ncurses` |
+| FreeBSD ARM64 | system clang; gcc14 (pkg) for `vm64-freebsd-arm64-gcc` | `cmake gcc14 libX11 libXext ncurses rsync sudo` |
+| FreeBSD AMD64 | gcc14 (pkg) | `cmake gcc14 libX11 libXext ncurses rsync sudo` |
+| FreeBSD AMD64 lib32 | system clang; `gcc`/`g++` inside `/compat/i386` chroot for `vm32-freebsd-amd64-lib32-gcc` | host: `cmake rsync sudo`; chroot: `gcc binutils libX11 libXext ncurses` |
 | NetBSD i386 | gcc12 (pkgin) | `cmake gcc12 libX11 libXext ncurses rsync jemalloc` |
 | NetBSD AMD64 | gcc12 (pkgin) | `cmake gcc12 libX11 libXext ncurses rsync` |
 | NetBSD macppc | gcc12 (pkgin) | `cmake gcc12 libX11 libXext ncurses rsync` |

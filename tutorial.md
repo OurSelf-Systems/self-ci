@@ -87,13 +87,15 @@ just SELFSRC=self64@current fullrun-vm32        # All vm32 platforms
 just SELFSRC=self64@current vm64-macos-native   # Fastest — no VM, runs directly
 just SELFSRC=self64@current vm64-ubuntu-arm64    # Near-native speed on Apple Silicon
 just SELFSRC=self64@current vm64-ubuntu-amd64    # Emulated, slower
-just SELFSRC=self64@current vm64-freebsd-arm64   # FreeBSD 15 arm64, hvf-accelerated
+just SELFSRC=self64@current vm64-freebsd-arm64   # FreeBSD 15 arm64, hvf-accelerated, system clang
+just SELFSRC=self64@current vm64-freebsd-arm64-gcc # FreeBSD 15 arm64, hvf-accelerated, gcc14
 just SELFSRC=self64@current vm64-freebsd-amd64   # FreeBSD 15 amd64, emulated
 just SELFSRC=self64@current vm64-netbsd-amd64    # NetBSD 10 amd64, emulated
 
 # vm32 (32-bit)
 just SELFSRC=self64@current vm32-ubuntu-amd64           # 32-bit build via multilib on AMD64
-just SELFSRC=self64@current vm32-freebsd-amd64-lib32    # 32-bit build on FreeBSD via lib32 chroot
+just SELFSRC=self64@current vm32-freebsd-amd64-lib32    # 32-bit build on FreeBSD via lib32 chroot, system clang
+just SELFSRC=self64@current vm32-freebsd-amd64-lib32-gcc # 32-bit build on FreeBSD via lib32 chroot, gcc
 just SELFSRC=self64@current vm32-netbsd-i386            # 32-bit build on NetBSD i386, emulated
 just SELFSRC=self64@current vm32-netbsd-macppc          # 32-bit build on NetBSD macppc (PowerPC), emulated
 just SELFSRC=self64@current vm32-netbsd-sparc64         # 32-bit build on NetBSD sparc64 (SPARC, -m32), emulated

@@ -190,6 +190,7 @@ fullrun-vm64:
     just vm64-ubuntu-arm64 && RESULTS+=("vm64-ubuntu-arm64: PASS") || { RESULTS+=("vm64-ubuntu-arm64: FAIL"); FAILS=$((FAILS + 1)); }
     just vm64-ubuntu-amd64 && RESULTS+=("vm64-ubuntu-amd64: PASS") || { RESULTS+=("vm64-ubuntu-amd64: FAIL"); FAILS=$((FAILS + 1)); }
     just vm64-freebsd-arm64 && RESULTS+=("vm64-freebsd-arm64: PASS") || { RESULTS+=("vm64-freebsd-arm64: FAIL"); FAILS=$((FAILS + 1)); }
+    just vm64-freebsd-arm64-gcc && RESULTS+=("vm64-freebsd-arm64-gcc: PASS") || { RESULTS+=("vm64-freebsd-arm64-gcc: FAIL"); FAILS=$((FAILS + 1)); }
     just vm64-freebsd-amd64 && RESULTS+=("vm64-freebsd-amd64: PASS") || { RESULTS+=("vm64-freebsd-amd64: FAIL"); FAILS=$((FAILS + 1)); }
     just vm64-netbsd-amd64 && RESULTS+=("vm64-netbsd-amd64: PASS") || { RESULTS+=("vm64-netbsd-amd64: FAIL"); FAILS=$((FAILS + 1)); }
     just vm64-netbsd-arm64 && RESULTS+=("vm64-netbsd-arm64: PASS") || { RESULTS+=("vm64-netbsd-arm64: FAIL"); FAILS=$((FAILS + 1)); }
@@ -227,6 +228,7 @@ fullrun-vm32:
 
     just vm32-ubuntu-amd64 && RESULTS+=("vm32-ubuntu-amd64: PASS") || { RESULTS+=("vm32-ubuntu-amd64: FAIL"); FAILS=$((FAILS + 1)); }
     just vm32-freebsd-amd64-lib32 && RESULTS+=("vm32-freebsd-amd64-lib32: PASS") || { RESULTS+=("vm32-freebsd-amd64-lib32: FAIL"); FAILS=$((FAILS + 1)); }
+    just vm32-freebsd-amd64-lib32-gcc && RESULTS+=("vm32-freebsd-amd64-lib32-gcc: PASS") || { RESULTS+=("vm32-freebsd-amd64-lib32-gcc: FAIL"); FAILS=$((FAILS + 1)); }
     just vm32-netbsd-i386 && RESULTS+=("vm32-netbsd-i386: PASS") || { RESULTS+=("vm32-netbsd-i386: FAIL"); FAILS=$((FAILS + 1)); }
     just vm32-netbsd-macppc && RESULTS+=("vm32-netbsd-macppc: PASS") || { RESULTS+=("vm32-netbsd-macppc: FAIL"); FAILS=$((FAILS + 1)); }
     just vm32-netbsd-sparc64 && RESULTS+=("vm32-netbsd-sparc64: PASS") || { RESULTS+=("vm32-netbsd-sparc64: FAIL"); FAILS=$((FAILS + 1)); }
@@ -476,6 +478,64 @@ vm64-freebsd-arm64:
     PORT=$(cat freebsd-arm64.port)
     set +o pipefail
     just _vm64-compile-freebsd-arm64 "$PORT" 2>&1 | tee -a "$LOG"
+    result=${PIPESTATUS[0]}
+    set -o pipefail
+    if [ $result -eq 0 ]; then
+        mkdir -p artifacts
+        sshpass -p ci scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -P "$PORT" \
+            ci@localhost:/tmp/self-build/build/Self "artifacts/Self-$NAME" || result=$?
+    fi
+    exit $result
+
+# Build and test vm64 on FreeBSD ARM64 (gcc14)
+[group('vm64')]
+vm64-freebsd-arm64-gcc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    NAME=vm64-freebsd-arm64-gcc
+    mkdir -p "{{justfile_directory()}}/artifacts/logs"
+    LOG="{{justfile_directory()}}/artifacts/logs/$NAME.log"
+    : > "$LOG"
+    START=$SECONDS
+    VM_UP=0
+    TIMEOUT_MARK="{{justfile_directory()}}/artifacts/logs/$NAME.timeout"
+    rm -f "$TIMEOUT_MARK"
+    ( sleep {{RUN_TIMEOUT_SECS}}
+      touch "$TIMEOUT_MARK"
+      just _kill-tree $$ TERM
+      sleep 10
+      just _kill-tree $$ KILL
+    ) &
+    WATCHDOG=$!
+    finalize() {
+        local code=$?
+        kill $WATCHDOG 2>/dev/null || true
+        wait $WATCHDOG 2>/dev/null || true
+        [ $VM_UP -eq 1 ] && just stop-freebsd-arm64-gcc 2>/dev/null || true
+        local elapsed=$((SECONDS - START))
+        local label=FAIL
+        if [ -f "$TIMEOUT_MARK" ]; then
+            label=TIMEOUT
+            rm -f "$TIMEOUT_MARK"
+            echo "[$NAME] aborted after {{RUN_TIMEOUT_SECS}}s timeout" | tee -a "$LOG"
+        fi
+        if [ $code -eq 0 ]; then
+            just _record-status "$NAME" PASS $elapsed "Self-$NAME"
+            just _pass "$NAME"
+        else
+            just _record-status "$NAME" "$label" $elapsed ""
+            just _fail "$NAME ($label)"
+        fi
+        just _generate-report
+    }
+    trap finalize EXIT
+    just _check-src
+    just start-freebsd-arm64-gcc 2>&1 | tee -a "$LOG"
+    VM_UP=1
+    PORT=$(cat freebsd-arm64-gcc.port)
+    set +o pipefail
+    just _vm64-compile-freebsd-arm64-gcc "$PORT" 2>&1 | tee -a "$LOG"
     result=${PIPESTATUS[0]}
     set -o pipefail
     if [ $result -eq 0 ]; then
@@ -896,6 +956,64 @@ vm32-freebsd-amd64-lib32:
     fi
     exit $result
 
+# Build and test vm32 on FreeBSD AMD64 lib32 (gcc)
+[group('vm32')]
+vm32-freebsd-amd64-lib32-gcc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    NAME=vm32-freebsd-amd64-lib32-gcc
+    mkdir -p "{{justfile_directory()}}/artifacts/logs"
+    LOG="{{justfile_directory()}}/artifacts/logs/$NAME.log"
+    : > "$LOG"
+    START=$SECONDS
+    VM_UP=0
+    TIMEOUT_MARK="{{justfile_directory()}}/artifacts/logs/$NAME.timeout"
+    rm -f "$TIMEOUT_MARK"
+    ( sleep {{RUN_TIMEOUT_SECS}}
+      touch "$TIMEOUT_MARK"
+      just _kill-tree $$ TERM
+      sleep 10
+      just _kill-tree $$ KILL
+    ) &
+    WATCHDOG=$!
+    finalize() {
+        local code=$?
+        kill $WATCHDOG 2>/dev/null || true
+        wait $WATCHDOG 2>/dev/null || true
+        [ $VM_UP -eq 1 ] && just stop-freebsd-amd64-lib32-gcc 2>/dev/null || true
+        local elapsed=$((SECONDS - START))
+        local label=FAIL
+        if [ -f "$TIMEOUT_MARK" ]; then
+            label=TIMEOUT
+            rm -f "$TIMEOUT_MARK"
+            echo "[$NAME] aborted after {{RUN_TIMEOUT_SECS}}s timeout" | tee -a "$LOG"
+        fi
+        if [ $code -eq 0 ]; then
+            just _record-status "$NAME" PASS $elapsed "Self-$NAME"
+            just _pass "$NAME"
+        else
+            just _record-status "$NAME" "$label" $elapsed ""
+            just _fail "$NAME ($label)"
+        fi
+        just _generate-report
+    }
+    trap finalize EXIT
+    just _check-src
+    just start-freebsd-amd64-lib32-gcc 2>&1 | tee -a "$LOG"
+    VM_UP=1
+    PORT=$(cat freebsd-amd64-lib32-gcc.port)
+    set +o pipefail
+    just _vm32-compile-freebsd-amd64-lib32-gcc "$PORT" 2>&1 | tee -a "$LOG"
+    result=${PIPESTATUS[0]}
+    set -o pipefail
+    if [ $result -eq 0 ]; then
+        mkdir -p artifacts
+        sshpass -p ci scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -P "$PORT" \
+            ci@localhost:/tmp/self-build/build/Self "artifacts/Self-$NAME" || result=$?
+    fi
+    exit $result
+
 # Build and test vm32 on NetBSD i386
 [group('vm32')]
 vm32-netbsd-i386:
@@ -1178,17 +1296,30 @@ _vm64-compile-ubuntu-amd64 port:
     @just do {{port}} 'cd /tmp/self-build && build/Self -s objects/auto.snap64 --runAutomaticTests --headless'
     @just _banner "Finished vm64 on Ubuntu AMD64"
 
-# FreeBSD recipes use gcc14 (installed via cloud-init) instead of the system
-# clang. Stock LLVM clang on aarch64 generates a bytecode interpreter whose
+# FreeBSD vm64 builds come in two flavours. The un-suffixed recipes use the
+# system clang so that clang-specific breakage stays visible; the -gcc recipes
+# use gcc14 (installed via cloud-init) and are the known-good baseline.
+# Stock LLVM clang on aarch64 generates a bytecode interpreter whose
 # recursive cycle (interpret_method -> interpret -> try_pic_entry -> send ->
 # ... -> interpret_method) consumes ~10× the C++ stack of gcc/Apple-Clang for
-# the same Self code, blowing the 5 MB SelfStackLimit during world boot.
-# amd64 is included too — same toolchain, same risk, and gcc14 builds cleanly.
+# the same Self code, blowing the 5 MB SelfStackLimit during world boot, so
+# expect vm64-freebsd-arm64 to fail until that is fixed. vm64-freebsd-amd64
+# has no clang variant and always uses gcc14 — same toolchain, same risk.
 # Linker rpath needed because gcc14's libstdc++ depends on gcc14's libgcc_s,
 # not the older system one.
 FREEBSD_GCC_CMAKE := '-DCMAKE_C_COMPILER=/usr/local/bin/gcc14 -DCMAKE_CXX_COMPILER=/usr/local/bin/g++14 -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath=/usr/local/lib/gcc14'
 
 _vm64-compile-freebsd-arm64 port:
+    @just _action "Compiling vm64 on FreeBSD ARM64 (system clang)"
+    @just _rsync {{port}}
+    @just do {{port}} 'cd /tmp/self-build && cmake -S vm64 -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF && rm -f build/incls/_precompiled.hh.gch && cmake --build build -j$(sysctl -n hw.ncpu)'
+    @just do {{port}} 'cd /tmp/self-build && build/Self --vm-run-tests'
+    @just do {{port}} 'cd /tmp/self-build/objects && echo "saveAs: '"'"'auto.snap64'"'"'. _Quit" | ../build/Self -f worldBuilder.self -o morphic'
+    @just do {{port}} 'cd /tmp/self-build && echo "_Quit" | build/Self -s objects/auto.snap64'
+    @just do {{port}} 'cd /tmp/self-build && build/Self -s objects/auto.snap64 --runAutomaticTests --headless'
+    @just _banner "Finished vm64 on FreeBSD ARM64 (system clang)"
+
+_vm64-compile-freebsd-arm64-gcc port:
     @just _action "Compiling vm64 on FreeBSD ARM64 (gcc14)"
     @just _rsync {{port}}
     @just do {{port}} 'cd /tmp/self-build && cmake -S vm64 -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF {{FREEBSD_GCC_CMAKE}} && rm -f build/incls/_precompiled.hh.gch && cmake --build build -j$(sysctl -n hw.ncpu)'
@@ -1196,7 +1327,7 @@ _vm64-compile-freebsd-arm64 port:
     @just do {{port}} 'cd /tmp/self-build/objects && echo "saveAs: '"'"'auto.snap64'"'"'. _Quit" | ../build/Self -f worldBuilder.self -o morphic'
     @just do {{port}} 'cd /tmp/self-build && echo "_Quit" | build/Self -s objects/auto.snap64'
     @just do {{port}} 'cd /tmp/self-build && build/Self -s objects/auto.snap64 --runAutomaticTests --headless'
-    @just _banner "Finished vm64 on FreeBSD ARM64"
+    @just _banner "Finished vm64 on FreeBSD ARM64 (gcc14)"
 
 _vm64-compile-freebsd-amd64 port:
     @just _action "Compiling vm64 on FreeBSD AMD64 (gcc14)"
@@ -1266,13 +1397,22 @@ _vm32-compile-ubuntu-amd64 port:
     @just _banner "Finished vm32 on Ubuntu AMD64"
 
 _vm32-compile-freebsd-amd64-lib32 port:
-    @just _action "Compiling vm32 on FreeBSD i386 chroot"
+    @just _action "Compiling vm32 on FreeBSD i386 chroot (system clang)"
+    @just _rsync {{port}}
+    @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF && cmake --build build -j$(sysctl -n hw.ncpu)"'
+    @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build/objects && echo \"saveAs: '"'"'auto.snap'"'"'. _Quit\" | ../build/Self -f worldBuilder.self -o morphic"'
+    @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && echo _Quit | build/Self -s objects/auto.snap"'
+    @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && build/Self -s objects/auto.snap --runAutomaticTests --headless"'
+    @just _banner "Finished vm32 on FreeBSD i386 chroot (system clang)"
+
+_vm32-compile-freebsd-amd64-lib32-gcc port:
+    @just _action "Compiling vm32 on FreeBSD i386 chroot (gcc)"
     @just _rsync {{port}}
     @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ && cmake --build build -j$(sysctl -n hw.ncpu)"'
     @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build/objects && echo \"saveAs: '"'"'auto.snap'"'"'. _Quit\" | ../build/Self -f worldBuilder.self -o morphic"'
     @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && echo _Quit | build/Self -s objects/auto.snap"'
     @just do {{port}} 'sudo chroot /compat/i386 /bin/sh -c "cd /tmp/self-build && build/Self -s objects/auto.snap --runAutomaticTests --headless"'
-    @just _banner "Finished vm32 on FreeBSD i386 chroot"
+    @just _banner "Finished vm32 on FreeBSD i386 chroot (gcc)"
 
 _vm32-compile-netbsd-i386 port:
     @just _action "Compiling vm32 on NetBSD i386"
