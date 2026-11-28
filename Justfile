@@ -24,12 +24,50 @@ NCPU := `sysctl -n hw.ncpu 2>/dev/null || echo 4`
 # Per-platform wall-clock timeout. Override via env, e.g. RUN_TIMEOUT_SECS=7200 just vm64-ubuntu-amd64
 RUN_TIMEOUT_SECS := env('RUN_TIMEOUT_SECS', '7200')
 
+# CPUs given to each emulated (amd64) guest that has 4 GB of memory.  QEMU
+# runs each on a host thread of its own, and the compile uses them all: on
+# NetBSD amd64 a whole job took 619s with 4 against 894s with 2.  The two
+# guests with 2 GB (NetBSD i386, Alpine x86) stay at 2, since four compilers
+# at once may not fit in their memory.  Override via env, e.g. EMU_SMP=2.
+EMU_SMP := env('EMU_SMP', '4')
+
+# Perl that runs the command given as its arguments and passes its output
+# through untouched, until the Self VM shows that it is waiting for an answer
+# nobody will give.  That is either its crash menu ("Self process N on HOST
+# has crashed. Do you want to: ...") or the bare "VM# " prompt at the start
+# of a line, which means the Self scheduler has stopped under whatever was
+# running; no healthy build or test run prints it.  The command is killed
+# there and the exit code is 70; otherwise the exit code is the command's own.
+# Used as:  perl -e '<this text>' command args...
+CRASH_WATCH := '''
+$pid = open($fh, "-|", @ARGV) or die "cannot run $ARGV[0]: $!";
+$seen = "";
+while (sysread($fh, $buf, 65536) > 0) {
+    syswrite(STDOUT, $buf);
+    $seen .= $buf;
+    if ($seen =~ /Self process \d+ on \S+ has crashed\./) {
+        syswrite(STDOUT, "\n\n[self-ci] the Self VM crashed: not waiting at its crash menu\n");
+        kill "TERM", $pid; sleep 2; kill "KILL", $pid;
+        exit 70;
+    }
+    if ($seen =~ /(?:^|\n)VM# $/) {
+        syswrite(STDOUT, "\n\n[self-ci] the Self VM fell back to its VM# prompt: not waiting there\n");
+        kill "TERM", $pid; sleep 2; kill "KILL", $pid;
+        exit 70;
+    }
+    $seen = substr($seen, -200) if length($seen) > 200;
+}
+close($fh);
+exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+'''
+
 # ─── Images ─────────────────────────────────────────────
 
 # vm64 platforms
 UBUNTU_ARM64_QCOW  := 'images/ubuntu-arm64.qcow2'
 UBUNTU_AMD64_QCOW  := 'images/ubuntu-amd64.qcow2'
 FREEBSD_ARM64_QCOW := 'images/freebsd-arm64.qcow2'
+FREEBSD_ARM64_GCC_QCOW := 'images/freebsd-arm64-gcc.qcow2'
 FREEBSD_AMD64_QCOW := 'images/freebsd-amd64.qcow2'
 NETBSD_AMD64_QCOW  := 'images/netbsd-amd64.qcow2'
 NETBSD_ARM64_QCOW  := 'images/netbsd-arm64.qcow2'
@@ -39,6 +77,7 @@ ALPINE_ARM64_QCOW  := 'images/alpine-arm64.qcow2'
 # vm platforms (32-bit, usually 64 bit host with multilib support)
 UBUNTU_MULTILIB_QCOW  := 'images/ubuntu-amd64-multilib.qcow2'
 FREEBSD_LIB32_QCOW := 'images/freebsd-amd64-lib32.qcow2'
+FREEBSD_LIB32_GCC_QCOW := 'images/freebsd-amd64-lib32-gcc.qcow2'
 NETBSD_I386_QCOW   := 'images/netbsd-i386.qcow2'
 NETBSD_MACPPC_QCOW  := 'images/netbsd-macppc.qcow2'
 NETBSD_SPARC64_QCOW := 'images/netbsd-sparc64.qcow2'
@@ -177,6 +216,202 @@ fullrun-all:
         just _pass "All suites passed"
     fi
 
+# Run recipes side by side, at most `jobs` at a time, and print one line as
+# each finishes.  Each recipe rewrites artifacts/index.html as it ends, as it
+# does when run alone.  What a job prints goes to artifacts/logs/<recipe>.console;
+# its own log and status file are written as usual.  Recipes joined with `+`
+# run one after another as a single job, for when two should not overlap.
+# Example:
+#   just parallel 2 vm64-alpine-arm64 vm64-freebsd-arm64+vm64-freebsd-arm64-gcc
+[group('Full Runs')]
+[doc('Run the given recipes side by side, at most `jobs` at a time')]
+parallel jobs +recipes:
+    #!/usr/bin/env bash
+    set -eo pipefail
+    cd "{{justfile_directory()}}"
+    just _check-src
+    JOBS="{{jobs}}"
+    case "$JOBS" in
+        ''|*[!0-9]*|0) echo "parallel: the first argument is how many jobs to run at once" >&2; exit 2 ;;
+    esac
+    LOGS=artifacts/logs
+    mkdir -p "$LOGS"
+    QUEUE=({{recipes}})
+    TOTAL=${#QUEUE[@]}
+    START=$SECONDS
+    PIDS=()
+    ITEMS=()
+    RUNNING=0
+    NEXT=0
+
+    # kill a process and everything below it, children first
+    killtree() {
+        local c
+        for c in $(pgrep -P "$1" 2>/dev/null); do killtree "$c"; done
+        kill -TERM "$1" 2>/dev/null || true
+    }
+    interrupted() {
+        echo ""
+        echo "interrupted: stopping the jobs still running"
+        local p
+        for p in "${PIDS[@]}"; do [ -n "$p" ] && killtree "$p"; done
+        wait 2>/dev/null || true
+        exit 130
+    }
+    trap interrupted INT TERM
+
+    # one line for a finished recipe, from its status file
+    report_one() {
+        local r=$1 result=MISSING secs=0
+        if [ -f "$LOGS/$r.status" ]; then
+            IFS='|' read -r result secs _ < "$LOGS/$r.status" || true
+        fi
+        printf '[%02d:%02d] %-7s %-34s %dm %02ds\n' \
+            $(((SECONDS - START) / 60)) $(((SECONDS - START) % 60)) \
+            "$result" "$r" $((secs / 60)) $((secs % 60))
+    }
+
+    launch() {
+        local item=$1 r
+        for r in ${item//+/ }; do rm -f "$LOGS/$r.status"; done
+        (
+            rc=0
+            for r in ${item//+/ }; do
+                just "$r" > "$LOGS/$r.console" 2>&1 < /dev/null || rc=1
+            done
+            exit $rc
+        ) &
+        PIDS+=($!)
+        ITEMS+=("$item")
+        RUNNING=$((RUNNING + 1))
+        printf '[%02d:%02d] started %s\n' $(((SECONDS - START) / 60)) $(((SECONDS - START) % 60)) "${item//+/, then }"
+    }
+
+    while [ $NEXT -lt $TOTAL ] || [ $RUNNING -gt 0 ]; do
+        while [ $RUNNING -lt $JOBS ] && [ $NEXT -lt $TOTAL ]; do
+            launch "${QUEUE[$NEXT]}"
+            NEXT=$((NEXT + 1))
+        done
+        sleep 2
+        for i in "${!PIDS[@]}"; do
+            p=${PIDS[$i]}
+            [ -z "$p" ] && continue
+            if ! kill -0 "$p" 2>/dev/null; then
+                wait "$p" 2>/dev/null || true
+                PIDS[$i]=""
+                RUNNING=$((RUNNING - 1))
+                for r in ${ITEMS[$i]//+/ }; do report_one "$r"; done
+            fi
+        done
+    done
+    trap - INT TERM
+
+    # once more, so that a job which left no status file shows as missing
+    just _generate-report > /dev/null 2>&1 || true
+
+    ELAPSED=$((SECONDS - START))
+    FAILS=0
+    echo ""
+    echo "============================="
+    printf '=== Results (%dm %ds) ===\n' $((ELAPSED / 60)) $((ELAPSED % 60))
+    echo "============================="
+    for item in "${QUEUE[@]}"; do
+        for r in ${item//+/ }; do
+            result=MISSING
+            [ -f "$LOGS/$r.status" ] && { IFS='|' read -r result _ < "$LOGS/$r.status" || true; }
+            if [ "$result" = PASS ]; then
+                echo "$(tput setaf 2 2>/dev/null)  $r: PASS$(tput sgr0 2>/dev/null)"
+            else
+                echo "$(tput setaf 1 2>/dev/null)  $r: $result$(tput sgr0 2>/dev/null)"
+                FAILS=$((FAILS + 1))
+            fi
+        done
+    done
+    echo ""
+    if [ $FAILS -gt 0 ]; then
+        just _fail "$FAILS platform(s) failed"
+        exit 1
+    else
+        just _pass "All platforms passed"
+    fi
+
+# Run the active platforms for both vm64 and vm32 from one pool, `jobs` at a
+# time (default 4).  The macOS build and the ARM64 guests are queued first:
+# they are hardware accelerated and finish in a minute or two each.  The
+# emulated guests follow, longest first, a quarter of an hour or more each.
+# A guest is given up to 4 GB of memory and four cores, so mind the host's.
+# NetBSD macppc and sparc64 are not run here: use their own recipes.
+[group('Full Runs')]
+[doc('Run all active platforms, `jobs` at a time (no macppc or sparc64)')]
+fullrun-parallel jobs='4':
+    just parallel {{jobs}} \
+        vm64-macos-native \
+        vm64-ubuntu-arm64 \
+        vm64-freebsd-arm64 \
+        vm64-freebsd-arm64-gcc \
+        vm64-netbsd-arm64 \
+        vm64-alpine-arm64 \
+        vm32-freebsd-amd64-lib32 \
+        vm32-freebsd-amd64-lib32-gcc \
+        vm32-alpine-x86 \
+        vm64-alpine-amd64 \
+        vm64-ubuntu-amd64 \
+        vm32-ubuntu-amd64 \
+        vm32-netbsd-i386 \
+        vm64-freebsd-amd64 \
+        vm64-netbsd-amd64
+
+# Run every vm64 and vm32 platform except NetBSD macppc and sparc64, one after
+# another.  The same list as fullrun-parallel, which runs them side by side.
+[group('Full Runs')]
+[doc('Run all platforms one at a time, except macppc and sparc64')]
+fullrun-most:
+    #!/usr/bin/env bash
+    just _check-src || exit 1
+    RESULTS=()
+    FAILS=0
+    START=$SECONDS
+
+    for r in \
+        vm64-macos-native \
+        vm64-ubuntu-arm64 \
+        vm64-freebsd-arm64 \
+        vm64-freebsd-arm64-gcc \
+        vm64-netbsd-arm64 \
+        vm64-alpine-arm64 \
+        vm64-ubuntu-amd64 \
+        vm64-freebsd-amd64 \
+        vm64-netbsd-amd64 \
+        vm64-alpine-amd64 \
+        vm32-ubuntu-amd64 \
+        vm32-freebsd-amd64-lib32 \
+        vm32-freebsd-amd64-lib32-gcc \
+        vm32-netbsd-i386 \
+        vm32-alpine-x86
+    do
+        just "$r" && RESULTS+=("$r: PASS") || { RESULTS+=("$r: FAIL"); FAILS=$((FAILS + 1)); }
+    done
+
+    ELAPSED=$((SECONDS - START))
+    echo ""
+    echo "============================="
+    printf '=== Results (%dm %ds) ===\n' $((ELAPSED / 60)) $((ELAPSED % 60))
+    echo "============================="
+    for r in "${RESULTS[@]}"; do
+        if [[ "$r" == *PASS ]]; then
+            echo "$(tput setaf 2)  $r$(tput sgr0)"
+        else
+            echo "$(tput setaf 1)  $r$(tput sgr0)"
+        fi
+    done
+    echo ""
+    if [ $FAILS -gt 0 ]; then
+        just _fail "$FAILS platform(s) failed"
+        exit 1
+    else
+        just _pass "All platforms passed"
+    fi
+
 # Run all vm64 platforms
 [group('Full Runs')]
 fullrun-vm64:
@@ -272,9 +507,9 @@ vm64-macos-native:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -329,9 +564,9 @@ vm64-ubuntu-arm64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -387,9 +622,9 @@ vm64-ubuntu-amd64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -445,9 +680,9 @@ vm64-freebsd-arm64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -561,9 +796,9 @@ vm64-freebsd-amd64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -619,9 +854,9 @@ vm64-netbsd-amd64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -677,9 +912,9 @@ vm64-netbsd-arm64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -735,9 +970,9 @@ vm64-alpine-amd64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -793,9 +1028,9 @@ vm64-alpine-arm64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -855,9 +1090,9 @@ vm32-ubuntu-amd64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -913,9 +1148,9 @@ vm32-freebsd-amd64-lib32:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -1029,9 +1264,9 @@ vm32-netbsd-i386:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -1087,9 +1322,9 @@ vm32-netbsd-macppc:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -1146,9 +1381,9 @@ vm32-netbsd-sparc64:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -1204,9 +1439,9 @@ vm32-alpine-x86:
     rm -f "$TIMEOUT_MARK"
     ( sleep {{RUN_TIMEOUT_SECS}}
       touch "$TIMEOUT_MARK"
-      pkill -TERM -P $$ 2>/dev/null || true
+      just _kill-tree $$ TERM
       sleep 10
-      pkill -KILL -P $$ 2>/dev/null || true
+      just _kill-tree $$ KILL
     ) &
     WATCHDOG=$!
     finalize() {
@@ -1272,9 +1507,21 @@ _vm64-compile-macos-native:
     rm -f "$BUILD_DIR/incls/_precompiled.hh.gch"
     cmake --build "$BUILD_DIR" -j{{NCPU}}
     SELFVM="$BUILD_DIR/Self.app/Contents/MacOS/Self"
-    $SELFVM --vm-run-tests
-    (cd "{{SRCDIR}}/objects" && echo "saveAs: 'auto.snap64'. _Quit" | $SELFVM -f worldbuilder.self -o morphic)
-    $SELFVM -s "{{SRCDIR}}/objects/auto.snap64" --runAutomaticTests --headless
+    # each Self run stops at once if the VM reaches its crash menu
+    WATCH='{{CRASH_WATCH}}'
+    perl -e "$WATCH" $SELFVM --vm-run-tests
+    (cd "{{SRCDIR}}/objects" && echo "saveAs: 'auto.snap64'. _Quit" | perl -e "$WATCH" $SELFVM -f worldbuilder.self -o morphic)
+    if [ -t 0 ]; then
+        perl -e "$WATCH" $SELFVM -s "{{SRCDIR}}/objects/auto.snap64" --runAutomaticTests --headless
+    else
+        # No terminal: keep the console's input open, or it quits at
+        # end-of-file before the tests have run (see the `do` recipe).
+        hold=$(mktemp -u "${TMPDIR:-/tmp}/self-ci-stdin.XXXXXX")
+        mkfifo "$hold"
+        exec 3<>"$hold"
+        rm -f "$hold"
+        perl -e "$WATCH" $SELFVM -s "{{SRCDIR}}/objects/auto.snap64" --runAutomaticTests --headless <&3
+    fi
 
 _vm64-compile-ubuntu-arm64 port:
     @just _action "Compiling vm64 on Ubuntu ARM64"
@@ -2477,7 +2724,7 @@ start-ubuntu-amd64:
     echo "$PORT" > ubuntu-amd64.port
     qemu-system-x86_64 \
         -machine q35 -cpu qemu64 \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -drive file={{UBUNTU_AMD64_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
         -pidfile ubuntu-amd64.pid \
@@ -2503,7 +2750,7 @@ start-ubuntu-amd64-multilib:
     echo "$PORT" > ubuntu-amd64-multilib.port
     qemu-system-x86_64 \
         -machine q35 -cpu qemu64 \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -drive file={{UBUNTU_MULTILIB_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
         -pidfile ubuntu-amd64-multilib.pid \
@@ -2529,7 +2776,7 @@ start-freebsd-amd64-lib32:
     echo "$PORT" > freebsd-amd64-lib32.port
     qemu-system-x86_64 \
         -machine q35 -cpu qemu64 \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -drive file={{FREEBSD_LIB32_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
         -pidfile freebsd-amd64-lib32.pid \
@@ -2572,6 +2819,78 @@ stop-freebsd-arm64:
     just _stop-vm freebsd-arm64.pid "$port"
     rm -f freebsd-arm64.port
 
+# The gcc builds have an image of their own, so that they can run alongside
+# the clang builds.  It is a thin overlay on the clang build's image (a few
+# hundred KB, nothing is ever written to it), made here when it is missing or
+# older than the image it sits on.
+[private]
+_overlay-image base overlay:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f "{{base}}" ]; then
+        echo "ERROR: {{base}} not found: provision it first" >&2
+        exit 1
+    fi
+    if [ ! -f "{{overlay}}" ] || [ "{{base}}" -nt "{{overlay}}" ]; then
+        rm -f "{{overlay}}"
+        qemu-img create -q -f qcow2 -F qcow2 -b "$(basename "{{base}}")" "{{overlay}}"
+    fi
+
+# Boot the FreeBSD AMD64 lib32 VM used for the gcc build (snapshot mode)
+[group('Advanced')]
+start-freebsd-amd64-lib32-gcc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _action "Starting FreeBSD AMD64 lib32 VM (gcc)"
+    just _overlay-image "{{FREEBSD_LIB32_QCOW}}" "{{FREEBSD_LIB32_GCC_QCOW}}"
+    PORT=$(just _free-port)
+    echo "$PORT" > freebsd-amd64-lib32-gcc.port
+    qemu-system-x86_64 \
+        -machine q35 -cpu qemu64 \
+        -m 4G -smp {{EMU_SMP}} \
+        -drive file={{FREEBSD_LIB32_GCC_QCOW}},if=virtio,snapshot=on \
+        -nic user,hostfwd=tcp::${PORT}-:22 \
+        -pidfile freebsd-amd64-lib32-gcc.pid \
+        -display none -daemonize
+    just _wait-for-ssh "$PORT"
+    just _banner "FreeBSD AMD64 lib32 VM (gcc) running on port $PORT"
+
+# Shut down the FreeBSD AMD64 lib32 VM used for the gcc build
+[group('Advanced')]
+stop-freebsd-amd64-lib32-gcc:
+    #!/usr/bin/env bash
+    port=$(cat freebsd-amd64-lib32-gcc.port 2>/dev/null || echo "0")
+    just _stop-vm freebsd-amd64-lib32-gcc.pid "$port"
+    rm -f freebsd-amd64-lib32-gcc.port
+
+# Boot the FreeBSD ARM64 VM used for the gcc build (snapshot mode, hvf-accelerated)
+[group('Advanced')]
+start-freebsd-arm64-gcc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _action "Starting FreeBSD ARM64 VM (gcc)"
+    just _overlay-image "{{FREEBSD_ARM64_QCOW}}" "{{FREEBSD_ARM64_GCC_QCOW}}"
+    PORT=$(just _free-port)
+    echo "$PORT" > freebsd-arm64-gcc.port
+    qemu-system-aarch64 \
+        -machine virt -accel hvf -cpu host \
+        -m 4G -smp 4 \
+        -drive file={{FREEBSD_ARM64_GCC_QCOW}},if=virtio,snapshot=on \
+        -bios /opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+        -nic user,hostfwd=tcp::${PORT}-:22 \
+        -pidfile freebsd-arm64-gcc.pid \
+        -display none -daemonize
+    just _wait-for-ssh "$PORT"
+    just _banner "FreeBSD ARM64 VM (gcc) running on port $PORT"
+
+# Shut down the FreeBSD ARM64 VM used for the gcc build
+[group('Advanced')]
+stop-freebsd-arm64-gcc:
+    #!/usr/bin/env bash
+    port=$(cat freebsd-arm64-gcc.port 2>/dev/null || echo "0")
+    just _stop-vm freebsd-arm64-gcc.pid "$port"
+    rm -f freebsd-arm64-gcc.port
+
 # Boot FreeBSD AMD64 VM (snapshot mode, TCG-emulated, for vm64)
 [group('Advanced')]
 start-freebsd-amd64:
@@ -2582,7 +2901,7 @@ start-freebsd-amd64:
     echo "$PORT" > freebsd-amd64.port
     qemu-system-x86_64 \
         -machine q35 -cpu qemu64 \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -drive file={{FREEBSD_AMD64_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
         -pidfile freebsd-amd64.pid \
@@ -2634,7 +2953,7 @@ start-netbsd-amd64:
     echo "$PORT" > netbsd-amd64.port
     qemu-system-x86_64 \
         -machine q35 -cpu qemu64 \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -drive file={{NETBSD_AMD64_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
         -pidfile netbsd-amd64.pid \
@@ -2795,7 +3114,7 @@ start-alpine-amd64:
     echo "$PORT" > alpine-amd64.port
     qemu-system-x86_64 \
         -machine q35 -cpu Nehalem \
-        -m 4G -smp 2 \
+        -m 4G -smp {{EMU_SMP}} \
         -device virtio-rng-pci \
         -drive file={{ALPINE_AMD64_QCOW}},if=virtio,snapshot=on \
         -nic user,hostfwd=tcp::${PORT}-:22 \
@@ -2873,9 +3192,48 @@ do target *ARGS:
     # (nonexistent) X11 askpass helper instead of the pty sshpass watches,
     # failing auth with "Permission denied". Same guard as _rsync.
     unset DISPLAY SSH_ASKPASS
-    sshpass -p ci ssh ci@localhost -p "$port" \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR "($CMD) 2>&1"
+    # Now and then the login itself is refused ("Permission denied") although
+    # the password is right, more often when the host is busy.  Nothing has
+    # run in the guest when that happens, so it is safe to try again.  ssh's
+    # own messages are held back in a file so they can be looked at; the
+    # guest's output all arrives on stdout and is not delayed.
+    ssh_err=$(mktemp "${TMPDIR:-/tmp}/self-ci-ssh.XXXXXX")
+    run_ssh() {
+        # stops at once if the Self VM in the guest reaches its crash menu
+        perl -e '{{CRASH_WATCH}}' \
+            sshpass -p ci ssh ci@localhost -p "$port" \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR "($CMD) 2>&1" 2> "$ssh_err"
+    }
+    if [ ! -t 0 ]; then
+        # Not started from a terminal (cron, an agent, input from /dev/null).
+        # ssh would pass end-of-file straight on, and the Self console quits
+        # at end-of-file: a test run then stops before it has run anything
+        # and still exits 0.  So pass on whatever input there is, and after
+        # that keep the far end open.  A fifo this shell holds open for
+        # writing never reads as finished.
+        hold=$(mktemp -u "${TMPDIR:-/tmp}/self-ci-stdin.XXXXXX")
+        mkfifo "$hold"
+        exec 3<>"$hold"
+        rm -f "$hold"
+        cat >&3 <&0 &
+        feeder=$!
+    fi
+    rc=0
+    for attempt in 1 2 3; do
+        rc=0
+        if [ -t 0 ]; then run_ssh || rc=$?; else run_ssh <&3 || rc=$?; fi
+        if [ $rc -eq 255 ] && grep -q "Permission denied" "$ssh_err" && [ $attempt -lt 3 ]; then
+            echo "[do] login refused, trying again ($attempt)" >&2
+            sleep 3
+            continue
+        fi
+        break
+    done
+    cat "$ssh_err" >&2
+    rm -f "$ssh_err"
+    [ -n "${feeder:-}" ] && { kill "$feeder" 2>/dev/null || true; }
+    exit $rc
 
 # Copy files to/from a running VM via SCP.
 # `target` may be a numeric port, platform short name (e.g. freebsd-arm64),
@@ -3099,6 +3457,30 @@ _wait-for-ssh port iterations='180':
     done
     echo "ERROR: SSH not available on port {{port}} after $(( {{iterations}} * 2 )) seconds"
     exit 1
+
+# Send `sig` to every process below `root`, children first, but not to root
+# itself and not to the branch this recipe was started from.  A job's
+# watchdog uses it on a timeout: the job's shell must live on to record the
+# result and stop its VM, while everything it started has to go, however
+# deep (just, ssh, perl, a Self VM on macOS).
+[private]
+_kill-tree root sig='TERM':
+    #!/usr/bin/env bash
+    mine=" "
+    p=$$
+    while [ -n "$p" ] && [ "$p" != 1 ] && [ "$p" != "{{root}}" ]; do
+        mine="$mine$p "
+        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    done
+    walk() {
+        local c
+        for c in $(pgrep -P "$1" 2>/dev/null); do
+            case "$mine" in *" $c "*) continue ;; esac
+            walk "$c"
+            kill -{{sig}} "$c" 2>/dev/null || true
+        done
+    }
+    walk "{{root}}"
 
 _stop-vm pidfile port:
     #!/usr/bin/env bash
@@ -3686,6 +4068,10 @@ _generate-report:
     LOGS_DIR="$REPORT_DIR/logs"
     OUT="$REPORT_DIR/index.html"
     mkdir -p "$LOGS_DIR"
+    # Jobs running side by side may get here together: each writes its own
+    # copy and moves it into place, so the page is always a whole one.
+    TMP_OUT=$(mktemp "$REPORT_DIR/.index.html.XXXXXX")
+    trap 'rm -f "$TMP_OUT"' EXIT
 
     shopt -s nullglob
     statuses=("$LOGS_DIR"/*.status)
@@ -3825,5 +4211,7 @@ _generate-report:
     </body>
     </html>
     FOOTER
-    } > "$OUT"
+    } > "$TMP_OUT"
+    chmod 644 "$TMP_OUT"
+    mv -f "$TMP_OUT" "$OUT"
     just _action "Report: $OUT"
