@@ -50,11 +50,11 @@ UBUNTU_ARM64_URL   := 'https://cloud-images.ubuntu.com/noble/current/noble-serve
 UBUNTU_AMD64_URL   := 'https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img'
 FREEBSD_AMD64_URL  := 'https://download.freebsd.org/releases/VM-IMAGES/15.0-RELEASE/amd64/Latest/FreeBSD-15.0-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz'
 FREEBSD_ARM64_URL  := 'https://download.freebsd.org/releases/VM-IMAGES/15.0-RELEASE/aarch64/Latest/FreeBSD-15.0-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2.xz'
-NETBSD_I386_URL    := 'http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/i386/'
-NETBSD_AMD64_URL   := 'http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/amd64/'
-NETBSD_ARM64_URL   := 'http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/evbarm-aarch64/'
-NETBSD_MACPPC_URL   := 'http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/macppc/'
-NETBSD_SPARC64_URL  := 'http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/images/NetBSD-10.1-sparc64.iso'
+NETBSD_I386_URL    := 'https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/i386/'
+NETBSD_AMD64_URL   := 'https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/amd64/'
+NETBSD_ARM64_URL   := 'https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/evbarm-aarch64/'
+NETBSD_MACPPC_URL   := 'https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/macppc/'
+NETBSD_SPARC64_URL  := 'https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/images/NetBSD-10.1-sparc64.iso'
 # Alpine ships no 32-bit cloud images (cloud/ is x86_64+aarch64 only), so x86
 # is installed from the virt ISO by an expect script — see provision-alpine-x86.
 ALPINE_X86_ISO_URL       := 'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86/alpine-virt-3.24.1-x86.iso'
@@ -705,8 +705,8 @@ vm64-netbsd-arm64:
     }
     trap finalize EXIT
     just _check-src
-    just start-netbsd-arm64 2>&1 | tee -a "$LOG"
     VM_UP=1
+    just start-netbsd-arm64 2>&1 | tee -a "$LOG"
     PORT=$(cat netbsd-arm64.port)
     set +o pipefail
     just _vm64-compile-netbsd-arm64 "$PORT" 2>&1 | tee -a "$LOG"
@@ -1897,7 +1897,8 @@ provision-netbsd-arm64:
         -kernel images/netbsd-arm64-kernel.img.gz \
         -append 'root=NAME=netbsd-root' \
         -netdev user,id=net0,hostfwd=tcp::${PORT}-:22 \
-        -device virtio-net-pci,netdev=net0 \
+        -device virtio-net-pci,netdev=net0,ctrl_vq=off \
+        -device virtio-rng-pci \
         -pidfile netbsd-arm64-provision.pid \
         -display none -daemonize
     just _wait-for-ssh "$PORT"
@@ -2087,7 +2088,7 @@ provision-netbsd-sparc64:
     just _action "Installing 32-bit X11 libs from NetBSD/sparc xbase + xcomp"
     sshpass -p ci ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -p "$PORT" ci@localhost \
-        'set -e; cd /tmp && ftp -4 -V -o xbase-sparc.tgz http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/sparc/binary/sets/xbase.tgz && ftp -4 -V -o xcomp-sparc.tgz http://ftp.netbsd.org/pub/NetBSD/NetBSD-10.1/sparc/binary/sets/xcomp.tgz && sudo rm -rf /tmp/sparc-xbase /tmp/sparc-xcomp && sudo mkdir -p /tmp/sparc-xbase /tmp/sparc-xcomp /usr/X11R7/lib/sparc && sudo tar -xzf /tmp/xbase-sparc.tgz -C /tmp/sparc-xbase && sudo tar -xzf /tmp/xcomp-sparc.tgz -C /tmp/sparc-xcomp && sudo sh -c "cd /tmp/sparc-xbase/usr/X11R7/lib && cp -P lib*.so* /usr/X11R7/lib/sparc/" && sudo sh -c "cd /tmp/sparc-xcomp/usr/X11R7/lib && cp lib*.a /usr/X11R7/lib/sparc/" && SPARC=/usr/X11R7/lib/sparc && LIBS="X11 Xext Xft Xrender fontconfig freetype ICE SM Xt Xmu Xcursor Xfixes Xi Xrandr Xinerama Xpm Xtst" && ALL_A="" && for lib in $LIBS; do [ -f "$SPARC/lib$lib.a" ] && ALL_A="$ALL_A $SPARC/lib$lib.a"; done && COMMON="$SPARC/libxcb.a $SPARC/libXau.a $SPARC/libXdmcp.a -lexpat -lz" && for lib in $LIBS; do if [ -f "$SPARC/lib$lib.a" ]; then sudo rm -f "$SPARC/lib$lib.so" && echo "GROUP ( $ALL_A $COMMON )" | sudo tee "$SPARC/lib$lib.so" > /dev/null; fi; done && sudo rm -rf /tmp/sparc-xbase /tmp/sparc-xcomp /tmp/xbase-sparc.tgz /tmp/xcomp-sparc.tgz'
+        'set -e; cd /tmp && ftp -4 -V -o xbase-sparc.tgz https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/sparc/binary/sets/xbase.tgz && ftp -4 -V -o xcomp-sparc.tgz https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.1/sparc/binary/sets/xcomp.tgz && sudo rm -rf /tmp/sparc-xbase /tmp/sparc-xcomp && sudo mkdir -p /tmp/sparc-xbase /tmp/sparc-xcomp /usr/X11R7/lib/sparc && sudo tar -xzf /tmp/xbase-sparc.tgz -C /tmp/sparc-xbase && sudo tar -xzf /tmp/xcomp-sparc.tgz -C /tmp/sparc-xcomp && sudo sh -c "cd /tmp/sparc-xbase/usr/X11R7/lib && cp -P lib*.so* /usr/X11R7/lib/sparc/" && sudo sh -c "cd /tmp/sparc-xcomp/usr/X11R7/lib && cp lib*.a /usr/X11R7/lib/sparc/" && SPARC=/usr/X11R7/lib/sparc && LIBS="X11 Xext Xft Xrender fontconfig freetype ICE SM Xt Xmu Xcursor Xfixes Xi Xrandr Xinerama Xpm Xtst" && ALL_A="" && for lib in $LIBS; do [ -f "$SPARC/lib$lib.a" ] && ALL_A="$ALL_A $SPARC/lib$lib.a"; done && COMMON="$SPARC/libxcb.a $SPARC/libXau.a $SPARC/libXdmcp.a -lexpat -lz" && for lib in $LIBS; do if [ -f "$SPARC/lib$lib.a" ]; then sudo rm -f "$SPARC/lib$lib.so" && echo "GROUP ( $ALL_A $COMMON )" | sudo tee "$SPARC/lib$lib.so" > /dev/null; fi; done && sudo rm -rf /tmp/sparc-xbase /tmp/sparc-xcomp /tmp/xbase-sparc.tgz /tmp/xcomp-sparc.tgz'
     #
     # Build a 32-bit phkmalloc to replace libc's jemalloc. Self's SPARC JIT
     # clobbers %g7, which the ELF ABI reserves for TLS — jemalloc reads TLS
@@ -2649,6 +2650,17 @@ stop-netbsd-amd64:
 # -kernel (no UEFI/edk2). Disk is virtio-blk; root is found by GPT label.
 # HVF-accelerated on Apple Silicon: GENERIC64 is a generic ARMv8-A kernel, so
 # -cpu host works (the cortex-a57 default was only relevant for TCG emulation).
+#
+# ctrl_vq=off: NetBSD's vioif(4) deadlocks on ~40% of boots waiting for a
+# virtio-net control-virtqueue completion (cv_wait "ctrl_vq" in
+# vioif_set_rx_filter, seen under QEMU 11.1.2/HVF). The guest reaches login:
+# but never answers TCP, so _wait-for-ssh times out. Hiding CTRL_VQ makes the
+# driver skip control commands entirely (0/8 hangs vs 3/8 with it on).
+# virtio-rng-pci: without it the guest waits ~60s for entropy at boot.
+#
+# VM_UP is set before start-netbsd-arm64 so that a failed start still runs
+# stop-netbsd-arm64 in finalize; otherwise the daemonized qemu leaks and holds
+# netbsd-arm64.pid, and the next start fails with "Cannot lock pid file".
 [group('Advanced')]
 start-netbsd-arm64:
     #!/usr/bin/env bash
@@ -2664,7 +2676,8 @@ start-netbsd-arm64:
         -kernel images/netbsd-arm64-kernel.img.gz \
         -append 'root=NAME=netbsd-root' \
         -netdev user,id=net0,hostfwd=tcp::${PORT}-:22 \
-        -device virtio-net-pci,netdev=net0 \
+        -device virtio-net-pci,netdev=net0,ctrl_vq=off \
+        -device virtio-rng-pci \
         -pidfile netbsd-arm64.pid \
         -display none -daemonize
     just _wait-for-ssh "$PORT"
