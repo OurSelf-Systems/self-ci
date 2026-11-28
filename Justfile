@@ -1435,10 +1435,16 @@ _vm32-compile-netbsd-macppc port:
 _vm32-compile-netbsd-sparc64 port:
     @just _action "Compiling vm32 (sparc -m32) on NetBSD sparc64"
     @just _rsync {{port}}
-    # /usr/lib/sparc/libphkmalloc.a is added to the link line (installed by
-    # provision-netbsd-sparc64) to override libc's TLS-using malloc — Self's
-    # SPARC JIT clobbers %g7. See upstream issue russellallen/self#149.
-    @just do {{port}} 'cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS="-m32 -Wl,-rpath,/usr/X11R7/lib/sparc:/usr/lib/sparc /usr/lib/sparc/libphkmalloc.a" -DCMAKE_LIBRARY_PATH="/usr/lib/sparc;/usr/X11R7/lib/sparc" -DCMAKE_INCLUDE_PATH="/usr/X11R7/include" && cmake --build build -j$(sysctl -n hw.ncpu)'
+    # -DSELF_PHKMALLOC=ON compiles the phkmalloc bundled in vm/src/any/phkmalloc
+    # (upstream PR #187) into the executable, replacing libc's jemalloc. Self's
+    # SPARC JIT clobbers %g7, the TLS register, and jemalloc reads TLS, so any
+    # jemalloc call from JIT-reached code SEGVs (upstream issue #149). The
+    # bundled build also provides sallocx() for true_size_of_malloced_obj and
+    # drops -ljemalloc. The old link of the provision-time
+    # /usr/lib/sparc/libphkmalloc.a never took effect: CMake places
+    # CMAKE_EXE_LINKER_FLAGS before the object files, and GNU ld extracts
+    # nothing from an archive that precedes every undefined reference.
+    @just do {{port}} 'cd /tmp/self-build && cmake -S vm -B build -DCMAKE_BUILD_TYPE=Release -DSELF_QUARTZ=OFF -DSELF_PHKMALLOC=ON -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS="-m32 -Wl,-rpath,/usr/X11R7/lib/sparc:/usr/lib/sparc" -DCMAKE_LIBRARY_PATH="/usr/lib/sparc;/usr/X11R7/lib/sparc" -DCMAKE_INCLUDE_PATH="/usr/X11R7/include" && cmake --build build -j$(sysctl -n hw.ncpu)'
     @just do {{port}} 'cd /tmp/self-build/objects && echo "saveAs: '"'"'auto.snap'"'"'. _Quit" | ../build/Self -f worldBuilder.self -o morphic'
     @just do {{port}} 'cd /tmp/self-build && echo "_Quit" | build/Self -s objects/auto.snap'
     @just do {{port}} 'cd /tmp/self-build && build/Self -s objects/auto.snap --runAutomaticTests --headless'
